@@ -77,6 +77,379 @@ jobs:
           echo "::error::Unable to install Android NDK $NDK_VERSION after three attempts"
           exit 1
 
+      - name: Update to ReChord v1.31.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned to ReChord v1.31.0. To update later, change this one commit id.
+          git fetch --depth 1 https://github.com/dabestakoh/ReChord 91f00c5f950a4d9b1def03ad6121c3ea7ff348b3
+          git checkout FETCH_HEAD -- .
+
+      - name: Add libuac
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/MagosVox/libuac libuac
+          git -C libuac checkout 71d82fd14a1a93d28b0807c5744dfe901df9cf21
+          sed -i 's/id("com.android.library")/id("com.android.library")\n    id("org.jetbrains.kotlin.android")/' libuac/android/library/build.gradle.kts
+          cat >> settings.gradle.kts <<'EOF'
+          include(":kotlin")
+          project(":kotlin").projectDir = file("libuac/kotlin")
+          include(":uac-android")
+          project(":uac-android").projectDir = file("libuac/android/library")
+          EOF
+          printf '\ndependencies { implementation(project(":uac-android")) }\n' >> app/build.gradle.kts
+
+      - name: Add libuac playback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/src/main/java/com/music/bitchord/playback/audio/bitperfect/usb/LibuacTransport.kt <<'KOTLIN'
+          package com.music.bitchord.playback.audio.bitperfect.usb
+
+          import android.hardware.usb.UsbConstants
+          import android.hardware.usb.UsbDevice
+          import android.hardware.usb.UsbDeviceConnection
+          import android.hardware.usb.UsbInterface
+          import android.hardware.usb.UsbManager
+          import com.music.bitchord.playback.audio.bitperfect.*
+          import io.github.magosvox.libuac.android.*
+          import io.github.magosvox.libuac.clock.*
+          import io.github.magosvox.libuac.descriptor.parseConfiguration
+          import io.github.magosvox.libuac.plan.*
+          import io.github.magosvox.libuac.port.PortSession
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.util.concurrent.Executors
+          import java.util.concurrent.Future
+          import java.util.concurrent.TimeUnit
+
+          /** ReChord's USB_DIRECT output, played through libuac. Volume follows the phone's media volume. */
+          internal class LibuacTransport private constructor(
+              private val connection: UsbDeviceConnection,
+              private val claimed: UsbInterface,
+              private val stream: UacStream,
+              override val deviceName: String,
+              private val audio: android.media.AudioManager,
+          ) : BitPerfectTransport {
+              override val driver = BitPerfectDriver.USB_DIRECT
+              override val sampleRate = stream.plan.sampleRateHz
+              override val channelCount = stream.plan.channels
+              override val outputBits = stream.plan.subslotBytes * 8
+              override val validBits = stream.plan.bitResolution
+              override val bufferSizeFrames = stream.ringFrames.toLong()
+              override val generation = nextTransportGeneration()
+
+              private val frameBytes = stream.plan.frameBytes
+              private val control = Executors.newSingleThreadExecutor()
+              private var scratch = ByteArray(0)
+              private var gain = 0.0
+              private var gainReadNs = 0L
+
+              /** Media volume as -56 dB to -6 dB; zero mutes. Digital, so not bit-perfect. */
+              private fun volumeGain(): Double {
+                  val now = System.nanoTime()
+                  if (now - gainReadNs > 50_000_000L) {
+                      gainReadNs = now
+                      val step = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+                      val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                      gain = if (step <= 0) 0.0 else Math.pow(10.0, (50.0 * step / max - 56.0) / 20.0)
+                  }
+                  return gain
+              }
+              private var accepted = 0L
+              private var confirmed = 0L
+              @Volatile private var base = 0L
+              private var finalFrame: Long? = null
+              private var started = false
+              private var playing = false
+              private var closed = false
+              private var progressNs = 0L
+              private var reset: Future<*>? = null
+              @Volatile private var failure: TransportFailure? = null
+
+              private fun fail(kind: FailureKind, message: String): TransportFailure =
+                  failure ?: TransportFailure(kind, message).also {
+                      failure = it
+                      com.music.bitchord.data.AppDiagnostics.recordUsb("libuac: $message")
+                  }
+
+              private fun command(block: () -> UacStatus?): Future<*> = control.submit {
+                  try {
+                      val status = block()
+                      if (status != null && status != UacStatus.OK) fail(FailureKind.IO, "command failed: $status")
+                  } catch (e: Exception) {
+                      fail(FailureKind.IO, "command failed: ${e.message}")
+                  }
+              }
+
+              override fun write(buffer: ByteBuffer, generation: Long, startFrame: Long): WriteResult {
+                  failure?.let { return WriteResult.Failed(it) }
+                  if (closed || generation != this.generation || startFrame != accepted || finalFrame != null) {
+                      return WriteResult.Failed(TransportFailure(FailureKind.PROTOCOL, "Invalid libuac write"))
+                  }
+                  if (reset?.isDone == false) return WriteResult.Backpressure
+                  val bytes = minOf(buffer.remaining(), 65_536) / frameBytes * frameBytes
+                  if (bytes == 0) return WriteResult.Backpressure
+                  if (scratch.size < bytes) scratch = ByteArray(bytes)
+                  buffer.duplicate().get(scratch, 0, bytes)
+                  val wire = ByteBuffer.wrap(scratch, 0, bytes).order(ByteOrder.LITTLE_ENDIAN)
+                  BitPerfectPcm.applyGain(wire, 0, wire, 0, bytes, outputBits, validBits, volumeGain())
+                  val frames = stream.write(scratch, 0, bytes / frameBytes)
+                  if (frames == 0) return WriteResult.Backpressure
+                  accepted += frames
+                  return WriteResult.Accepted(frames)
+              }
+
+              override fun play() {
+                  if (closed || playing) return
+                  playing = true
+                  progressNs = System.nanoTime()
+                  val first = !started
+                  started = true
+                  command {
+                      if (first) {
+                          stream.start().also {
+                              var tid = stream.workerTid
+                              var tries = 0
+                              while (tid <= 0 && tries++ < 50) {
+                                  Thread.sleep(2)
+                                  tid = stream.workerTid
+                              }
+                              if (tid > 0) runCatching {
+                                  android.os.Process.setThreadPriority(tid, android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                              }
+                          }
+                      } else {
+                          stream.resume()
+                      }
+                  }
+              }
+
+              override fun pause() {
+                  if (closed || !playing) return
+                  playing = false
+                  command { stream.pause() }
+              }
+
+              override fun flush() {
+                  if (closed) return
+                  accepted = 0
+                  confirmed = 0
+                  finalFrame = null
+                  progressNs = System.nanoTime()
+                  reset = command {
+                      val status = stream.flush()
+                      base = stream.completedSourceBytes()
+                      status
+                  }
+              }
+
+              override fun requestDrain(finalFrame: Long) {
+                  this.finalFrame = finalFrame
+              }
+
+              override fun healthCheck(): HealthSnapshot {
+                  val now = System.nanoTime()
+                  if (!closed && reset?.isDone != false) {
+                      val done = ((stream.completedSourceBytes() - base) / frameBytes).coerceIn(confirmed, accepted)
+                      if (done > confirmed || !playing || done == accepted) progressNs = now
+                      confirmed = done
+                      if (now - progressNs > 3_000_000_000L) fail(FailureKind.TIMEOUT, "no frames played for 3 s")
+                  }
+                  val state = when {
+                      closed -> TransportState.CLOSED
+                      failure != null -> TransportState.FAILED
+                      finalFrame == confirmed -> TransportState.DRAINED
+                      finalFrame != null && playing -> TransportState.DRAINING
+                      playing -> TransportState.RUNNING
+                      accepted == 0L -> TransportState.READY
+                      else -> TransportState.PAUSED
+                  }
+                  return HealthSnapshot(generation, state, confirmed, failure)
+              }
+
+              override fun close() {
+                  if (closed) return
+                  closed = true
+                  runCatching {
+                      val c = stream.counters()
+                      com.music.bitchord.data.AppDiagnostics.recordUsb(
+                          "libuac closed: underruns=${c.underrunEvents} silentFrames=${c.underrunSilenceFrames}",
+                      )
+                  }
+                  val done = control.submit {
+                      runCatching { stream.close() }
+                      runCatching { stream.free() }
+                      runCatching { connection.releaseInterface(claimed) }
+                      connection.close()
+                  }
+                  control.shutdown()
+                  runCatching { done.get(1500, TimeUnit.MILLISECONDS) }
+              }
+
+              companion object {
+                  /** Tries the song's own format first, then the nearest the DAC takes. ReChord resamples to match. */
+                  fun open(
+                      manager: UsbManager, device: UsbDevice, rate: Int, channels: Int, sourceBits: Int,
+                      audio: android.media.AudioManager,
+                  ): LibuacTransport {
+                      val rates = BitPerfectPcm.rankRates(rate, BitPerfectPcm.STANDARD_RATES + rate)
+                      val depths = listOf(sourceBits, 24, 16).filter { it <= sourceBits }.distinct()
+                      var failure: Exception? = null
+                      for (candidate in rates) {
+                          for (bits in depths) {
+                              try {
+                                  return openExact(manager, device, candidate, channels, bits, audio)
+                              } catch (e: Exception) {
+                                  failure = e
+                              }
+                          }
+                      }
+                      throw failure ?: IllegalStateException("no usable format for ${rate}Hz")
+                  }
+
+                  private fun openExact(
+                      manager: UsbManager, device: UsbDevice, rate: Int, channels: Int, sourceBits: Int,
+                      audio: android.media.AudioManager,
+                  ): LibuacTransport {
+                      check(channels in 1..2) { "libuac plays stereo only" }
+                      val connection = checkNotNull(manager.openDevice(device)) { "cannot open USB device" }
+                      var claimed: UsbInterface? = null
+                      var stream: UacStream? = null
+                      try {
+                          val session = PortSession(AndroidUsbControlPort(device, connection))
+                          val configuration = parseConfiguration(connection.rawDescriptors, session.logger)
+                          val request = PlaybackRequest(rate, 2, sourceBitDepth = sourceBits)
+                          fun plan(range: RateRange?): PlaybackPlan =
+                              when (val result = planPlayback(configuration, request, FidelityPolicy.BIT_PERFECT, range)) {
+                                  is PlaybackPlanResult.Planned -> result.plan
+                                  is PlaybackPlanResult.Unsupported -> error("unsupported: ${result.reason}")
+                              }
+                          val firstClock = plan(null).clock
+                          val range = if (firstClock is Uac2ClockPlan) {
+                              Uac2ClockConfigurator.readRateRange(session, firstClock)
+                          } else {
+                              null
+                          }
+                          val plan = plan(range)
+                          val iface = (0 until device.interfaceCount).map(device::getInterface).first {
+                              it.interfaceClass == UsbConstants.USB_CLASS_AUDIO && it.interfaceSubclass == 2 &&
+                                  it.id == plan.interfaceNumber
+                          }
+                          check(connection.claimInterface(iface, true)) { "cannot claim USB interface" }
+                          claimed = iface
+                          Thread.sleep(60)
+                          val clock = plan.clock
+                          var discovery = false
+                          if (clock is Uac2ClockPlan) {
+                              val baseline = checkNotNull(scanBaseline(configuration, range)) { "no baseline rate" }
+                              val outcome = Uac2ClockConfigurator.configurePreOpen(
+                                  session, clock, baselineRateHz = baseline, rateRangeKnown = range is RateRange.Ranges,
+                              )
+                              check(outcome.readyToOpen) { "DAC clock refused ${rate}Hz" }
+                              discovery = outcome.feedbackDiscoveryPermitted
+                          }
+                          val opened = UacStream.open(
+                              connection, plan, StreamPolicy(SilenceDomain.PCM, ringFrames = plan.sampleRateHz), discovery,
+                          )
+                          stream = opened
+                          if (clock is Uac1ClockPlan) {
+                              check(Uac1EndpointConfigurator.configurePostOpen(session, clock).readyToOpen) {
+                                  "DAC refused ${rate}Hz"
+                              }
+                          }
+                          val name = (device.productName ?: "USB audio") + " (libuac)"
+                          return LibuacTransport(connection, iface, opened, name, audio)
+                      } catch (e: Throwable) {
+                          runCatching { stream?.close() }
+                          runCatching { stream?.free() }
+                          claimed?.let { runCatching { connection.releaseInterface(it) } }
+                          connection.close()
+                          throw e
+                      }
+                  }
+              }
+          }
+          KOTLIN
+          python3 - <<'PY'
+          p="app/src/main/java/com/music/bitchord/playback/audio/bitperfect/BitPerfectOutput.kt"
+          s=open(p).read()
+          mark="        var asked: VolumeKind? = null\n"
+          assert s.count(mark)==1
+          add=("        try {\n"
+               "            return com.music.bitchord.playback.audio.bitperfect.usb.LibuacTransport.open(\n"
+               "                usb, device, format.sampleRate, format.channels, format.sourceBits,\n"
+               "                context.getSystemService(android.media.AudioManager::class.java),\n"
+               "            ).also { onDirectDac(id) }\n"
+               "        } catch (error: Throwable) {\n"
+               "            com.music.bitchord.data.AppDiagnostics.recordUsb(\"libuac failed, using old driver: ${error.message}\")\n"
+               "        }\n")
+          open(p,"w").write(s.replace(mark,add+mark))
+          PY
+
+      - name: Persona name
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i 's/ReChord Preview/Persona/' app/src/dev/AndroidManifest.xml
+          sed -i '/create("dev")/,/create("prod")/s/"ReChord Preview"/"Persona"/' app/build.gradle.kts
+
+      - name: Persona icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f persona-icon.png ]; then
+            echo "::warning::persona-icon.png not found in the repo root, keeping the old icon"
+            exit 0
+          fi
+          mkdir -p app/src/dev/res/drawable-nodpi app/src/dev/res/mipmap-anydpi
+          cp persona-icon.png app/src/dev/res/drawable-nodpi/ic_persona_fg.png
+          cat > app/src/dev/res/mipmap-anydpi/ic_launcher.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@android:color/black" />
+              <foreground android:drawable="@drawable/ic_persona_fg" />
+          </adaptive-icon>
+          XML
+          cp app/src/dev/res/mipmap-anydpi/ic_launcher.xml app/src/dev/res/mipmap-anydpi/ic_launcher_round.xml
+
+      - name: Relax DSD length check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = "app/src/main/java/com/music/bitchord/playback/dsd/DsdExtractor.kt"
+          s = open(p).read()
+          old = "input.length == fileEnd))"
+          assert s.count(old) == 1
+          open(p, "w").write(s.replace(old, "input.length >= fileEnd))"))
+          PY
+
+      - name: Persona in-app logo
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/persona_logo.xml <<'XML'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="28dp"
+              android:height="28dp"
+              android:viewportWidth="256"
+              android:viewportHeight="256">
+              <path android:pathData="M52,150 A76,76 0 0 1 204,150" android:strokeColor="#FFFFFFFF" android:strokeWidth="12" android:strokeLineCap="round" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M50,118 A10,10 0 0 0 40,128 L40,176 A10,10 0 0 0 50,186 L58,186 A8,8 0 0 0 66,178 L66,126 A8,8 0 0 0 58,118 Z" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M206,118 A10,10 0 0 1 216,128 L216,176 A10,10 0 0 1 206,186 L198,186 A8,8 0 0 1 190,178 L190,126 A8,8 0 0 1 198,118 Z" />
+              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="M128,82 A44,56 0 1 0 128,194 A44,56 0 1 0 128,82 Z M128,89 A37,49 0 1 1 128,187 A37,49 0 1 1 128,89 Z" />
+              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="M128,82 A44,56 0 0 1 128,194 Z M142,121 L162,121 L162,126 L142,126 Z M136,166 L158,166 L158,170 L136,170 Z" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M14,112 h4 v32 h-4 Z M22,98 h4 v60 h-4 Z M30,108 h4 v40 h-4 Z M226,108 h4 v40 h-4 Z M234,98 h4 v60 h-4 Z M242,112 h4 v32 h-4 Z" />
+              <path android:pathData="M121,128 L113,152 L124,154" android:strokeColor="#FFFFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round" />
+              <path android:pathData="M104,168 L118,166" android:strokeColor="#FFFFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round" />
+          </vector>
+          XML
+          for f in app/src/main/res/drawable/ic_logo.xml sharedUi/src/commonMain/composeResources/drawable/ic_logo.xml; do
+            if [ -f "$f" ]; then cp /tmp/persona_logo.xml "$f"; fi
+          done
+
       - name: Write local.properties
         shell: bash
         env:
@@ -111,7 +484,7 @@ jobs:
           STATS_API_URL: ${{ vars.STATS_API_URL }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDevRelease -PbitchordArm64Only=true \
+          ./gradlew :app:assembleDevRelease -PbitchordArm64Only=true -Pbitchord.bundleWear=false \
             -Pbitchord.buildNumber="${GITHUB_RUN_NUMBER}" \
             --build-cache --parallel --max-workers=4 --stacktrace
 
@@ -147,19 +520,6 @@ jobs:
             echo "::error::Preview APK version does not match Gradle ($expected_version)"
             exit 1
           fi
-          # The watch app rides inside, and only pairs when signed as the phone app is.
-          watch_dir=$(mktemp -d)
-          unzip -q "${apks[0]}" assets/wear/BitChordWear.apk -d "$watch_dir"
-          watch="$watch_dir/assets/wear/BitChordWear.apk"
-          watch_signer=$("$TOOLS/apksigner" verify --print-certs "$watch" |
-            sed -nE 's/^.*certificate SHA-256 digest:[[:space:]]*([[:xdigit:]:]+)[[:space:]]*$/\1/p' |
-            head -n1 | tr '[:upper:]' '[:lower:]' | tr -d ':')
-          if [ -z "$watch_signer" ] || [ "$watch_signer" != "$expected" ]; then
-            echo "::error::Watch app signer does not match the Preview APK"
-            exit 1
-          fi
-          watch_info=$("$TOOLS/aapt" dump badging "$watch")
-          grep -q "package: name='com.rechord.preview' " <<< "$watch_info"
           build_date=$(date -u +%Y%m%d)
           mkdir -p preview-assets
           apk_out="preview-assets/ReChord-Preview-v${expected_version}-b${GITHUB_RUN_NUMBER}-${build_date}-arm64.apk"
