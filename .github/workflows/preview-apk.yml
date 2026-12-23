@@ -77,12 +77,12 @@ jobs:
           echo "::error::Unable to install Android NDK $NDK_VERSION after three attempts"
           exit 1
 
-      - name: Update to ReChord v1.31.0
+      - name: Update to ReChord v1.32.0
         shell: bash
         run: |
           set -euo pipefail
-          # Pinned to ReChord v1.31.0. To update later, change this one commit id.
-          git fetch --depth 1 https://github.com/dabestakoh/ReChord 91f00c5f950a4d9b1def03ad6121c3ea7ff348b3
+          # Pinned to ReChord v1.32.0. To update later, change this one commit id.
+          git fetch --depth 1 https://github.com/dabestakoh/ReChord 48819cd6e88cdb46dec8af29d5ee2d03b963083d
           git checkout FETCH_HEAD -- .
 
       - name: Add libuac
@@ -377,7 +377,7 @@ jobs:
           s=open(p).read()
           mark="        var asked: VolumeKind? = null\n"
           assert s.count(mark)==1
-          add=("        try {\n"
+          add=("        if (format.dsdBitRate == null) try {\n"
                "            return com.music.bitchord.playback.audio.bitperfect.usb.LibuacTransport.open(\n"
                "                usb, device, format.sampleRate, format.channels, format.sourceBits,\n"
                "                context.getSystemService(android.media.AudioManager::class.java),\n"
