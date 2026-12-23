@@ -395,70 +395,54 @@ jobs:
           sed -i 's/ReChord Preview/Persona/' app/src/dev/AndroidManifest.xml
           sed -i '/create("dev")/,/create("prod")/s/"ReChord Preview"/"Persona"/' app/build.gradle.kts
 
-      - name: Persona icon
+      - name: Persona icons
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -f persona-icon.png ]; then
-            echo "::warning::persona-icon.png not found in the repo root, keeping the old icon"
-            exit 0
-          fi
-          mkdir -p app/src/dev/res/drawable-nodpi app/src/dev/res/mipmap-anydpi
-          cp persona-icon.png app/src/dev/res/drawable-nodpi/ic_persona_fg.png
-          cat > app/src/dev/res/mipmap-anydpi/ic_launcher.xml <<'XML'
-          <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@android:color/black" />
-              <foreground android:drawable="@drawable/ic_persona_fg" />
-          </adaptive-icon>
-          XML
-          cp app/src/dev/res/mipmap-anydpi/ic_launcher.xml app/src/dev/res/mipmap-anydpi/ic_launcher_round.xml
-
-      - name: Persona icon options
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -f app/src/dev/res/drawable-nodpi/ic_persona_fg.png ]; then
-            echo "::warning::no Persona icon image, leaving the icon picker alone"
-            exit 0
-          fi
           D=app/src/dev/res
-          mkdir -p $D/drawable $D/mipmap-anydpi
-          cat > $D/drawable/ic_persona_mono.xml <<'XML'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="1024"
-              android:viewportHeight="1024">
-              <group android:scaleX="0.62" android:scaleY="0.62" android:pivotX="513" android:pivotY="512">
-                  <path android:fillColor="#FF000000" android:pathData="M347,310 L413,310 L240,715 L180,715 Z M347,310 L413,310 L472,448 L438,516 L378,398 Z M252,562 L445,562 L445,625 L252,625 Z M437,625 L488,625 L662,403 L598,403 Z M497,632 L530,600 L590,715 L522,715 Z M593,310 L765,310 C825,310 862,365 862,432 C862,500 820,575 740,575 L653,575 L653,715 L588,715 L590,522 L653,458 L653,512 L760,512 C779,512 790,480 790,442 C790,404 779,372 760,372 L593,372 Z" />
-              </group>
-          </vector>
-          XML
-          cat > $D/mipmap-anydpi/ic_launcher.xml <<'XML'
+          if [ ! -f persona-icon.png ]; then
+            echo "::warning::persona-icon.png not found, keeping the old app icon"
+            exit 0
+          fi
+          mkdir -p $D/drawable-nodpi $D/drawable $D/mipmap-anydpi
+          cp persona-icon.png $D/drawable-nodpi/ic_persona_fg.png
+          MONO=""
+          if [ -f persona-inapp.png ]; then
+            cp persona-inapp.png $D/drawable-nodpi/ic_persona_inapp.png
+            cat > $D/drawable/ic_persona_inset.xml <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@android:color/black" />
-              <foreground android:drawable="@drawable/ic_persona_fg" />
-              <monochrome android:drawable="@drawable/ic_persona_mono" />
-          </adaptive-icon>
+          <inset xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/ic_persona_inapp"
+              android:inset="23%" />
           XML
-          cp $D/mipmap-anydpi/ic_launcher.xml $D/mipmap-anydpi/ic_launcher_round.xml
-          cat > $D/mipmap-anydpi/ic_monochrome.xml <<'XML'
+            MONO='    <monochrome android:drawable="@drawable/ic_persona_inset" />'
+          fi
+          cat > $D/mipmap-anydpi/ic_launcher.xml <<XML
           <?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
               <background android:drawable="@android:color/white" />
-              <foreground android:drawable="@drawable/ic_persona_mono" />
-              <monochrome android:drawable="@drawable/ic_persona_mono" />
+              <foreground android:drawable="@drawable/ic_persona_fg" />
+          $MONO
           </adaptive-icon>
           XML
-          python3 - <<'PY'
+          cp $D/mipmap-anydpi/ic_launcher.xml $D/mipmap-anydpi/ic_launcher_round.xml
+          if [ -f persona-inapp.png ]; then
+            cat > $D/mipmap-anydpi/ic_monochrome.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@android:color/black" />
+              <foreground android:drawable="@drawable/ic_persona_inset" />
+              <monochrome android:drawable="@drawable/ic_persona_inset" />
+          </adaptive-icon>
+          XML
+            python3 - <<'PY'
           p = "app/src/main/java/com/music/bitchord/ui/screens/SettingsGeneralSections.kt"
           s = open(p).read()
           old = "AppIcon.entries.forEach { option ->"
           assert s.count(old) == 1
           open(p, "w").write(s.replace(old, "AppIcon.entries.take(2).forEach { option ->"))
           PY
+          fi
 
       - name: Relax DSD length check
         shell: bash
@@ -476,18 +460,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/persona_logo.xml <<'XML'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="30dp"
-              android:height="21dp"
-              android:viewportWidth="740"
-              android:viewportHeight="520">
-              <path android:fillColor="#FFFFFFFF" android:pathData="M202,55 L268,55 L95,460 L35,460 Z M202,55 L268,55 L327,193 L293,261 L233,143 Z M107,307 L300,307 L300,370 L107,370 Z M292,370 L343,370 L517,148 L453,148 Z M352,377 L385,345 L445,460 L377,460 Z M448,55 L620,55 C680,55 717,110 717,177 C717,245 675,320 595,320 L508,320 L508,460 L443,460 L445,267 L508,203 L508,257 L615,257 C634,257 645,225 645,187 C645,149 634,117 615,117 L448,117 Z" />
-          </vector>
-          XML
-          for f in app/src/main/res/drawable/ic_logo.xml sharedUi/src/commonMain/composeResources/drawable/ic_logo.xml; do
-            if [ -f "$f" ]; then cp /tmp/persona_logo.xml "$f"; fi
-          done
+          if [ ! -f persona-inapp.png ]; then
+            echo "::warning::persona-inapp.png not found, keeping the in-app logo"
+            exit 0
+          fi
+          M=app/src/main/res/drawable/ic_logo.xml
+          if [ -f "$M" ]; then
+            rm "$M"
+            mkdir -p app/src/main/res/drawable-nodpi
+            cp persona-inapp.png app/src/main/res/drawable-nodpi/ic_logo.png
+          fi
+          C=sharedUi/src/commonMain/composeResources/drawable
+          if [ -f "$C/ic_logo.xml" ]; then
+            rm "$C/ic_logo.xml"
+            cp persona-inapp.png "$C/ic_logo.png"
+          fi
 
       - name: Write local.properties
         shell: bash
