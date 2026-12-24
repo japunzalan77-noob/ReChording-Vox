@@ -84,6 +84,11 @@ jobs:
           # Pinned to ReChord v1.32.0. To update later, change this one commit id.
           git fetch --depth 1 https://github.com/dabestakoh/ReChord 48819cd6e88cdb46dec8af29d5ee2d03b963083d
           git checkout FETCH_HEAD -- .
+          # Remove files this fork has that the pinned ReChord version no longer has
+          # (renamed or deleted upstream), so old and new code cannot clash.
+          git ls-tree -r --name-only HEAD | sort > /tmp/old_files.txt
+          git ls-tree -r --name-only FETCH_HEAD | sort > /tmp/new_files.txt
+          comm -23 /tmp/old_files.txt /tmp/new_files.txt | grep -v -E '^(\.github/|persona-)' | while IFS= read -r f; do rm -f -- "$f"; done || true
 
       - name: Add libuac
         shell: bash
