@@ -519,6 +519,13 @@ jobs:
             rm "$C/ic_logo.xml"
             cp persona-inapp.png "$C/ic_logo.png"
           fi
+          # Status bar and notification icon (shows an alpha-only shape, so the same mask image works)
+          N=app/src/main/res/drawable/ic_notification_logo.xml
+          if [ -f "$N" ]; then
+            rm "$N"
+            mkdir -p app/src/main/res/drawable-nodpi
+            cp persona-inapp.png app/src/main/res/drawable-nodpi/ic_notification_logo.png
+          fi
 
       - name: Write local.properties
         shell: bash
