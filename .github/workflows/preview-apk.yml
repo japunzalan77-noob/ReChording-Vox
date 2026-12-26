@@ -1,5 +1,5 @@
-name: ReChord Preview APK
-run-name: ReChord Preview APK · ${{ github.ref_name }} (#${{ github.run_number }})
+name: Persona APK
+run-name: Persona APK · ${{ github.ref_name }} (#${{ github.run_number }})
 
 on:
   push:
@@ -400,6 +400,45 @@ jobs:
           sed -i 's/ReChord Preview/Persona/' app/src/dev/AndroidManifest.xml
           sed -i '/create("dev")/,/create("prod")/s/"ReChord Preview"/"Persona"/' app/build.gradle.kts
 
+      - name: Persona branding
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re
+          B = "app/src/main/java/com/music/bitchord/"
+          # 1) Visible text in every language file. Folder paths (Pictures/ReChord), URLs and credits are left alone.
+          pat = re.compile(r"(?<![/A-Za-z0-9_.@])ReChord(?![A-Za-z0-9_/]|\.[A-Za-z0-9])")
+          changed = 0
+          for root in ("app/src/main/res", "sharedUi/src", "shared"):
+              if not pathlib.Path(root).exists():
+                  continue
+              for f in pathlib.Path(root).rglob("strings.xml"):
+                  s = f.read_text(encoding="utf-8")
+                  t = pat.sub("Persona", s)
+                  if t != s:
+                      f.write_text(t, encoding="utf-8")
+                      changed += 1
+          print("string files changed:", changed)
+          # 2) The few visible names written directly in code (skipped with a warning if ReChord changes them).
+          edits = [
+              (B + "ui/app/AppChromeBars.kt", 'contentDescription = "ReChord",', 'contentDescription = "Persona",'),
+              (B + "ui/replay/year/ReplayYearStories.kt", 'text = "ReChord",', 'text = "Persona",'),
+              (B + "ui/replay/ReplayStories.kt", 'text = "ReChord",', 'text = "Persona",'),
+              (B + "ui/replay/ReplayPoster.kt", 'canvas.drawText("ReChord"', 'canvas.drawText("Persona"'),
+              (B + "ui/replay/ReplayPoster.kt", 'brand.measureText("ReChord")', 'brand.measureText("Persona")'),
+              (B + "ui/player/LyricsShareCard.kt", 'private const val BRAND = "ReChord"', 'private const val BRAND = "Persona"'),
+              (B + "ui/screens/SettingsChoicePages.kt", 'append("ReChord $version', 'append("Persona $version'),
+          ]
+          for path, old, new in edits:
+              f = pathlib.Path(path)
+              s = f.read_text(encoding="utf-8") if f.exists() else ""
+              if old in s:
+                  f.write_text(s.replace(old, new), encoding="utf-8")
+              else:
+                  print("::warning::skipped (not found):", path.split("/")[-1], old[:40])
+          PY
+
       - name: Persona icons
         shell: bash
         run: |
@@ -553,7 +592,7 @@ jobs:
           fi
           build_date=$(date -u +%Y%m%d)
           mkdir -p preview-assets
-          apk_out="preview-assets/ReChord-Preview-v${expected_version}-b${GITHUB_RUN_NUMBER}-${build_date}-arm64.apk"
+          apk_out="preview-assets/Persona-v${expected_version}-b${GITHUB_RUN_NUMBER}-${build_date}-arm64.apk"
           cp "${apks[0]}" "$apk_out"
           echo "apk_path=$apk_out" >> "$GITHUB_OUTPUT"
           echo "Preview signer, package and version verified: $(basename "$apk_out")"
