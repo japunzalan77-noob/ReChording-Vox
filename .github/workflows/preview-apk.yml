@@ -77,12 +77,12 @@ jobs:
           echo "::error::Unable to install Android NDK $NDK_VERSION after three attempts"
           exit 1
 
-      - name: Update to ReChord v1.32.0
+      - name: Update to ReChord v1.32.5
         shell: bash
         run: |
           set -euo pipefail
-          # Pinned to ReChord v1.32.0. To update later, change this one commit id.
-          git fetch --depth 1 https://github.com/dabestakoh/ReChord 48819cd6e88cdb46dec8af29d5ee2d03b963083d
+          # Pinned to ReChord v1.32.5. To update later, change this one commit id.
+          git fetch --depth 1 https://github.com/dabestakoh/ReChord 9f867e437995d933cf0aed4cc83610789883eadf
           git checkout FETCH_HEAD -- .
           # Remove files this fork has that the pinned ReChord version no longer has
           # (renamed or deleted upstream), so old and new code cannot clash.
